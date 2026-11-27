@@ -1,0 +1,23 @@
+# Salin ke config.toml lalu sesuaikan, atau kelola profil langsung dari TUI
+# (tombol `n` tambah profil, `e` ubah profil).
+#
+# Field profil:
+#   idbagian     id poli (62 = PENYAKIT DALAM)
+#   dokter       nama dokter (jam praktik dipilih di form saat mendaftar)
+#   idpenjamin   2 = BPJS Kesehatan, 1 = Umum / Cash
+#   key          No. BPJS / No. RM / NIK
+#   tanggallahir dd-mm-yyyy
+#   notelp       opsional: ganti no. telp hasil pencarian
+base_url = "https://pendaftaran.rsusebeningkasih.com"
+default_profile = "contoh"
+
+[retry]
+attempts = 5      # percobaan findPasien bila server/BPJS error
+delay_ms = 1500
+
+[profiles.contoh]
+idbagian = "62"               # PENYAKIT DALAM
+dokter = "Theofilus"
+idpenjamin = "2"              # BPJS Kesehatan
+key = "0001234567890"
+tanggallahir = "01-01-1970"
