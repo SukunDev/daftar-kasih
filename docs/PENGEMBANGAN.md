@@ -11,7 +11,7 @@ cargo run --release                   # -c <path> untuk config lain
 ```
 
 Alur: buka sesi → validasi tanggal → cek poli → cari dokter + jam → cek penjamin →
-`findPasien` (retry) → layar periksa data → Enter → popup `y/n` (hanya kirim asli) → simpan.
+`findPasien` (retry) → layar periksa data → Enter → popup tanggal & jam (`y` lanjut, `n` ubah) → simpan.
 
 ## Status
 
@@ -38,6 +38,8 @@ Disimpan di `logs/` di sebelah `config.toml` (berisi data pasien: di-gitignore, 
 - `simpan/<waktu>_request.txt`: data yang dikirim, ditulis sebelum request.
 - `simpan/<waktu>_response.html`: respons mentah server, ditulis sebelum diparsing. Bila
   parsing gagal, kode booking dicari di sini.
+- `uji-coba/CONTOH.pdf`: kartu contoh dari uji coba terakhir.
+- `simpan/<waktu>_cek.txt`: hasil cek ke RS bila hasil kirim tidak jelas.
 - `simpan/<waktu>_<KODE>.pdf`: Kartu Tanda Booking siap cetak.
 
 Bila log tidak bisa ditulis, pendaftaran tidak dikirim.
@@ -59,7 +61,8 @@ Bila log tidak bisa ditulis, pendaftaran tidak dikirim.
 
 | Keadaan | Penanganan |
 |---|---|
-| Kode booking tidak terbaca, HTTP 500, koneksi putus | respons mentah diarsipkan, hasil "Gagal", tidak ada tombol ulang |
+| Kode booking tidak terbaca, HTTP 500, koneksi putus | respons mentah diarsipkan, lalu status dicek ke RS lewat `findPasien` (`pastikan`): sudah masuk / belum masuk / tidak diketahui |
+| Aplikasi mati saat mengirim | dicek ke RS saat dibuka lagi (`cek_gantung`) |
 | Data yang sama pernah dikirim | peringatan di popup (`Journal::pernah_kirim`) |
 | Data diperiksa lebih dari 10 menit lalu | harus diperiksa ulang sebelum dikirim |
 | Ctrl+C saat mengirim | perlu dua kali |

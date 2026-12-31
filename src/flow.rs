@@ -7,8 +7,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::Api;
 use crate::config::{Profile, Retry};
-use crate::journal::Journal;
-use crate::parse::{self, FindPasien, Opt};
+use crate::journal::{Arsip, Journal};
+use crate::parse::{self, Booking, FindPasien, Opt};
 use crate::pdf;
 use crate::qr;
 
@@ -53,6 +53,8 @@ pub enum Event {
     SessionFailed(String),
     Ready(Box<Prepared>),
     Failed(String),
+    /// Hasil pengecekan pengiriman lama yang terputus.
+    Kabar(String),
     Done { ok: bool, text: String, pdf: Option<PathBuf> },
 }
 
@@ -65,6 +67,8 @@ pub struct Prepared {
     /// Semua rujukan pasien; yang dipakai ada di `rujukan_idx`.
     pub rujukan: Vec<Opt>,
     pub rujukan_idx: usize,
+    /// Nomor pencarian dari profil, untuk mengecek ulang ke RS setelah kirim.
+    pub key: String,
 }
 
 impl Prepared {
@@ -352,7 +356,7 @@ async fn run_prepare(
         ("Alamat", pasien.alamat.clone()),
         ("No. Telepon", notelp),
     ];
-    Ok(Prepared { summary, payload, rujukan: pasien.rujukan, rujukan_idx: 0 })
+    Ok(Prepared { summary, payload, rujukan: pasien.rujukan, rujukan_idx: 0, key: p.key.clone() })
 }
 
 /// Tolak data pasien yang tidak lengkap atau milik orang lain (mis. No. RM salah ketik).
@@ -371,28 +375,55 @@ fn cek_pasien(p: &parse::Pasien, lahir_profil: &str) -> Result<()> {
     Ok(())
 }
 
-/// Kirim ke `booking/simpan`, atau hanya tampilkan payload bila dry-run.
+/// Kirim ke `booking/simpan`, atau tampilkan hasil contoh bila uji coba.
 pub async fn submit(api: Api, journal: Journal, prepared: Prepared, dry_run: bool, tx: Tx) {
     if dry_run || !SIMPAN_ENABLED {
-        journal.log("INFO", "DRY-RUN selesai, booking/simpan tidak dipanggil");
-        let body = prepared
-            .payload
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let _ = tx.send(Event::Done {
-            ok: true,
-            text: format!(
-                "UJI COBA selesai: pendaftaran TIDAK dikirim ke RS{}.\nUbah Mode ke \"Kirim ke RS\" untuk mendaftar sungguhan.\n\nData yang akan dikirim:\n{body}",
-                if SIMPAN_ENABLED { "" } else { " (mode simpan dinonaktifkan)" }
-            ),
-            pdf: None,
-        });
+        journal.log("INFO", "UJI COBA selesai, booking/simpan tidak dipanggil");
+        let b = booking_contoh(&prepared);
+        let (kartu, pdf) = match pdf::kartu(&b, true).and_then(|d| journal.save_contoh(&d)) {
+            Ok(p) => (format!("Kartu PDF contoh: {}", p.display()), Some(p)),
+            Err(e) => (format!("Kartu PDF contoh gagal dibuat: {e:#}"), None),
+        };
+        let text = format!(
+            "{}\nIni hanya contoh, tidak ada yang dikirim ke RS.\n{}",
+            tampilan("UJI COBA BERHASIL", &b, &kartu),
+            if SIMPAN_ENABLED {
+                "Untuk mendaftar sungguhan, ubah Mode ke \"Kirim ke RS\"."
+            } else {
+                "Pengiriman sungguhan sedang dinonaktifkan."
+            }
+        );
+        let _ = tx.send(Event::Done { ok: true, text, pdf });
         return;
     }
-    let (ok, text, pdf) = send_simpan(&api, &journal, &prepared.payload).await;
+    let (ok, text, pdf) = send_simpan(&api, &journal, &prepared.payload, &prepared.key, &tx).await;
     let _ = tx.send(Event::Done { ok, text, pdf });
+}
+
+/// Kartu booking karangan dari data yang sudah diperiksa, untuk hasil uji coba.
+fn booking_contoh(p: &Prepared) -> Booking {
+    let ambil = |k: &str| p.summary.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone());
+    let mut rows = vec![("No. Antrian".to_string(), "00".to_string()), ("No. Booking".into(), "CONTOH".into())];
+    for (label, sumber) in [
+        ("No. RM", "No. RM"),
+        ("No. Kartu BPJS", "No. Penjamin"),
+        ("Nama Pasien", "Nama Pasien"),
+        ("Untuk Tanggal", "Tgl. Pelayanan"),
+        ("Poli", "Poli Tujuan"),
+        ("Dokter", "Dokter"),
+    ] {
+        if let Some(v) = ambil(sumber).filter(|v| !v.is_empty()) {
+            rows.push((label.into(), if label == "Dokter" { parse::dokter_name(&v) } else { v }));
+        }
+    }
+    Booking { kode: "CONTOH".into(), antrian: "00".into(), qr: "@CONTOH".into(), rows }
+}
+
+/// Isi layar Hasil: kode, lokasi PDF, QR, lalu detail kartu.
+fn tampilan(judul: &str, b: &Booking, kartu: &str) -> String {
+    let gambar = qr::render(&b.qr).unwrap_or_else(|| format!("(QR gagal dibuat, isi: {})", b.qr));
+    let rows: String = b.rows.iter().map(|(k, v)| format!("{k:<16}: {v}\n")).collect();
+    format!("{judul} · Kode booking {} · No. antrian {}\n{kartu}\n{gambar}\n\n{rows}", b.kode, b.antrian)
 }
 
 /// Kirim pendaftaran dengan jejak lengkap di disk: data dicatat sebelum request, respons
@@ -401,9 +432,10 @@ async fn send_simpan(
     api: &Api,
     journal: &Journal,
     payload: &[(String, String)],
+    key: &str,
+    tx: &Tx,
 ) -> (bool, String, Option<PathBuf>) {
-    const CEK: &str = "Pendaftaran mungkin sudah masuk. Cek dulu ke RS sebelum mengirim ulang.";
-    let arsip = match journal.begin_simpan(payload) {
+    let arsip = match journal.begin_simpan(payload, key) {
         Ok(a) => a,
         Err(e) => return (false, format!("Pendaftaran TIDAK dikirim karena log tidak bisa ditulis: {e:#}"), None),
     };
@@ -411,7 +443,8 @@ async fn send_simpan(
         Ok(r) => r,
         Err(e) => {
             journal.log("ERROR", &format!("SIMPAN tanpa respons: {e:#}"));
-            return (false, format!("{e:#}\n\n{CEK}\nData terkirim: {}", arsip.request.display()), None);
+            let (ok, status) = pastikan(api, journal, &arsip, payload, key, tx).await;
+            return (ok, format!("{status}\n\nPenyebab: {e:#}\nData terkirim: {}", arsip.request.display()), None);
         }
     };
     let saved = arsip.save_response(&res.body);
@@ -425,12 +458,13 @@ async fn send_simpan(
 
     let Some(b) = parse::parse_booking(&html) else {
         journal.log("ERROR", &format!("SIMPAN kode booking tidak terbaca. {masalah}\n{catatan}"));
+        let (ok, status) = pastikan(api, journal, &arsip, payload, key, tx).await;
         let text = parse::strip_html(&html);
         let text = if text.is_empty() { "(respons kosong)" } else { &text };
         return (
-            false,
+            ok,
             format!(
-                "Kode booking tidak ditemukan di respons server. {masalah}\n{CEK}\n{catatan}\n\nRespons:\n{text}"
+                "{status}\n\nKode booking tidak ditemukan di respons server. {masalah}\n{catatan}\n\nRespons:\n{text}"
             ),
             None,
         );
@@ -441,7 +475,7 @@ async fn send_simpan(
         &format!("SIMPAN BERHASIL kode={} antrian={}\n{masalah}\n{detail}\n{catatan}", b.kode, b.antrian),
     );
     // Pendaftaran sudah berhasil; gagal membuat PDF cukup jadi peringatan.
-    let (kartu, file) = match pdf::kartu(&b).and_then(|data| arsip.save_pdf(&b.kode, &data)) {
+    let (kartu, file) = match pdf::kartu(&b, false).and_then(|data| arsip.save_pdf(&b.kode, &data)) {
         Ok(p) => {
             journal.log("INFO", &format!("Kartu PDF: {}", p.display()));
             (format!("Kartu PDF: {}", p.display()), Some(p))
@@ -451,16 +485,103 @@ async fn send_simpan(
             (format!("Kartu PDF gagal dibuat: {e:#}"), None)
         }
     };
-    let gambar = qr::render(&b.qr).unwrap_or_else(|| format!("(QR gagal dibuat, isi: {})", b.qr));
-    let rows: String = b.rows.iter().map(|(k, v)| format!("{k:<16}: {v}\n")).collect();
-    (
-        true,
-        format!(
-            "PENDAFTARAN BERHASIL · Kode booking {} · No. antrian {}\n{kartu}\n{gambar}\n\n{rows}\n{catatan}",
-            b.kode, b.antrian,
-        ),
-        file,
-    )
+    (true, format!("{}\n{catatan}", tampilan("PENDAFTARAN BERHASIL", &b, &kartu)), file)
+}
+
+/// Status pendaftaran menurut RS.
+#[derive(Debug, PartialEq, Eq)]
+enum Cek {
+    Terdaftar(String),
+    Belum,
+    TidakTahu,
+}
+
+const CEK_JEDA: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 3000 });
+
+/// Tanya RS lewat `findPasien` (hanya membaca): server menjawab 203 bila pasien sudah
+/// mendaftar pada tanggal itu. "Belum" harus dijawab dua kali, karena pendaftaran yang
+/// baru dikirim bisa terlambat tercatat.
+async fn cek_terdaftar(api: &Api, data: &[(String, String)], key: &str) -> Cek {
+    let get = |k: &str| data.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or_default();
+    let mut belum = 0;
+    for _ in 0..4 {
+        tokio::time::sleep(CEK_JEDA).await;
+        let res = api.find_pasien(get("idpenjamin"), key, get("tanggallahir"), get("tglreg")).await;
+        match res.map(|b| parse::parse_find_pasien(&b)) {
+            Ok(Ok(FindPasien::AlreadyRegistered(m))) => return Cek::Terdaftar(m),
+            Ok(Ok(FindPasien::Found(_))) => {
+                belum += 1;
+                if belum == 2 {
+                    return Cek::Belum;
+                }
+            }
+            // Error server atau jawaban lain tidak membuktikan apa pun.
+            _ => {}
+        }
+    }
+    Cek::TidakTahu
+}
+
+/// Hasil kirim tidak jelas: cek ke RS, catat, dan jelaskan ke user. `true` = sudah masuk.
+async fn pastikan(
+    api: &Api,
+    journal: &Journal,
+    arsip: &Arsip,
+    data: &[(String, String)],
+    key: &str,
+    tx: &Tx,
+) -> (bool, String) {
+    let _ = tx.send(Event::Log("Hasil kirim tidak jelas, mengecek status pendaftaran ke RS…".into()));
+    match cek_terdaftar(api, data, key).await {
+        Cek::Terdaftar(m) => {
+            let _ = arsip.save_cek(true, &m);
+            journal.log("INFO", &format!("SIMPAN SUDAH MASUK menurut RS, kode booking tidak diketahui. {m}"));
+            (
+                true,
+                format!(
+                    "PENDAFTARAN SUDAH MASUK, tapi kode booking tidak terbaca.\nJangan kirim ulang. Tanyakan kode booking dan nomor antrian ke RS.\n\nKata RS: {m}"
+                ),
+            )
+        }
+        Cek::Belum => {
+            let _ = arsip.save_cek(false, "");
+            journal.log("WARN", "SIMPAN belum terdaftar menurut RS");
+            (
+                false,
+                "PENDAFTARAN BELUM MASUK menurut data RS (sudah dicek dua kali).\nAnda bisa mencoba lagi dari form.".into(),
+            )
+        }
+        Cek::TidakTahu => {
+            journal.log("WARN", "SIMPAN status tidak bisa dipastikan ke RS");
+            (
+                false,
+                "STATUS TIDAK DIKETAHUI: RS juga tidak bisa dicek saat ini.\nPendaftaran mungkin sudah masuk. Cek dulu ke RS sebelum mengirim ulang.".into(),
+            )
+        }
+    }
+}
+
+/// Saat aplikasi dibuka: cek pengiriman lama yang terputus (listrik mati, jendela ditutup).
+pub async fn cek_gantung(api: Api, journal: Journal, tx: Tx) {
+    for g in journal.gantung(chrono::Local::now().date_naive()) {
+        let get = |k: &str| g.data.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or_default();
+        let siapa = format!("{} tgl {}", get("namapasien"), get("tglreg"));
+        let pesan = match cek_terdaftar(&api, &g.data, &g.key).await {
+            Cek::Terdaftar(m) => {
+                let _ = g.arsip.save_cek(true, &m);
+                format!("Kiriman terputus {siapa}: SUDAH MASUK. Tanyakan kode booking ke RS, jangan kirim ulang.")
+            }
+            Cek::Belum => {
+                let _ = g.arsip.save_cek(false, "");
+                format!("Kiriman terputus {siapa}: BELUM MASUK menurut RS. Silakan daftar lagi.")
+            }
+            Cek::TidakTahu => {
+                format!("Kiriman terputus {siapa}: status belum bisa dicek. Tanyakan ke RS sebelum kirim ulang.")
+            }
+        };
+        journal.log("WARN", &pesan);
+        let _ = tx.send(Event::Kabar(pesan));
+    }
 }
 
 fn find_value<'a>(opts: &'a [Opt], value: &str) -> Option<&'a Opt> {
@@ -472,6 +593,16 @@ fn list(opts: &[Opt]) -> String {
         return "(kosong)".into();
     }
     opts.iter().map(|o| format!("{} [{}]", o.label, o.value)).collect::<Vec<_>>().join("; ")
+}
+
+/// "Senin, 4 Januari 2027"
+pub fn tanggal_panjang(d: NaiveDate) -> String {
+    use chrono::Datelike;
+    const BULAN: [&str; 12] = [
+        "Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September",
+        "Oktober", "November", "Desember",
+    ];
+    format!("{}, {} {} {}", hari(d), d.day(), BULAN[d.month0() as usize], d.year())
 }
 
 pub fn hari(d: NaiveDate) -> &'static str {
@@ -522,7 +653,7 @@ mod tests {
         let journal = Journal::new(dir.clone());
         let (api, h) = mock(raw).await;
         let payload = vec![("nopasien".into(), "100001".into()), ("notelp".into(), "08".to_string())];
-        let (ok, text, _) = send_simpan(&api, &journal, &payload).await;
+        let (ok, text, _) = send_simpan(&api, &journal, &payload, "123", &tx()).await;
         assert!(h.await.unwrap().starts_with("POST /booking/simpan"));
         let log = std::fs::read_to_string(journal.log_path()).unwrap();
         let mut arsip = String::new();
@@ -535,7 +666,7 @@ mod tests {
             }
             let isi = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
             if p.to_string_lossy().ends_with("_request.txt") {
-                assert_eq!(isi, "nopasien=100001\nnotelp=08\n");
+                assert_eq!(isi, "nopasien=100001\nnotelp=08\n_key=123\n");
             } else if p.extension().is_some_and(|e| e == "pdf") {
                 assert!(p.to_string_lossy().ends_with("_ABCDEF.pdf") && isi.starts_with("%PDF-"));
             } else {
@@ -610,12 +741,109 @@ mod tests {
             payload: vec![("norujukan".into(), "R1".into())],
             rujukan: vec![opt("R1"), opt("R2")],
             rujukan_idx: 0,
+            ..Default::default()
         };
         p.geser_rujukan(1);
         assert_eq!(p.payload[0].1, "R2");
         assert!(p.summary[0].1.contains("R2") && p.summary[0].1.contains("2 dari 2"));
         p.geser_rujukan(1);
         assert_eq!(p.payload[0].1, "R1");
+    }
+
+    fn tx() -> Tx {
+        tokio::sync::mpsc::unbounded_channel().0
+    }
+
+    /// Server tiruan berurutan: tiap koneksi dijawab satu respons (kosong = langsung putus).
+    /// Mengembalikan path yang diminta.
+    async fn server(jawaban: Vec<String>) -> (Api, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = Api::new(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+        let h = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for j in jawaban {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut got = String::new();
+                let mut buf = [0; 4096];
+                while !got.contains("tglreg=") {
+                    let n = s.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "request terputus: {got}");
+                    got.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                paths.push(got.split_whitespace().nth(1).unwrap().to_string());
+                s.write_all(j.as_bytes()).await.unwrap();
+            }
+            paths
+        });
+        (api, h)
+    }
+
+    const SUDAH: &str = r#"{"code":203,"message":"Pasien sudah mendaftar di poli <b>X</b>"}"#;
+    const BELUM: &str = r#"{"code":200,"status":1,"nopasien":"1","namapasien":"A"}"#;
+
+    fn ok200(body: &str) -> String {
+        http("200 OK", body.len(), body)
+    }
+
+    fn data_kirim() -> Vec<(String, String)> {
+        let besok = chrono::Local::now().date_naive() + chrono::Duration::days(1);
+        vec![
+            ("nopasien".into(), "1".into()),
+            ("namapasien".into(), "BUDI".into()),
+            ("idbagian".into(), "62".into()),
+            ("tglreg".into(), besok.format(parse::DATE_FMT).to_string()),
+        ]
+    }
+
+    /// Kirim dengan urutan jawaban server; hasil: (ok, teks, path diminta, status riwayat).
+    async fn tak_jelas(name: &str, jawaban: Vec<String>) -> (bool, String, Vec<String>, &'static str) {
+        let dir = tmp(name);
+        let j = Journal::new(dir.clone());
+        let (api, h) = server(jawaban).await;
+        let (ok, text, _) = send_simpan(&api, &j, &data_kirim(), "123", &tx()).await;
+        let hasil = j.pernah_kirim(&data_kirim()).unwrap().hasil;
+        std::fs::remove_dir_all(dir).unwrap();
+        (ok, text, h.await.unwrap(), hasil)
+    }
+
+    #[tokio::test]
+    async fn unclear_result_is_checked_with_hospital() {
+        // Tanpa respons sama sekali, cek pertama error server, lalu ternyata sudah masuk.
+        let (ok, text, paths, hasil) =
+            tak_jelas("cek-masuk", vec![String::new(), ok200("<p>error</p>"), ok200(BELUM), ok200(SUDAH)]).await;
+        assert!(ok && text.contains("SUDAH MASUK") && text.contains("di poli X"), "{text}");
+        assert_eq!(hasil, "BERHASIL");
+        // Pengecekan tidak pernah mengirim ulang.
+        assert_eq!(paths.iter().filter(|p| p.contains("simpan")).count(), 1, "{paths:?}");
+
+        let (ok, text, _, hasil) =
+            tak_jelas("cek-belum", vec![ok200("<p>Kuota habis</p>"), ok200(BELUM), ok200(BELUM)]).await;
+        assert!(!ok && text.contains("BELUM MASUK") && text.contains("Kuota habis"), "{text}");
+        assert_eq!(hasil, "menurut RS belum terdaftar");
+
+        // Satu jawaban "belum" saja tidak cukup untuk menyuruh user kirim ulang.
+        let (ok, text, _, hasil) = tak_jelas("cek-ragu", vec![String::new(), ok200(BELUM)]).await;
+        assert!(!ok && text.contains("STATUS TIDAK DIKETAHUI") && text.contains("Cek dulu"), "{text}");
+        assert_eq!(hasil, "hasilnya tidak jelas");
+    }
+
+    #[tokio::test]
+    async fn interrupted_submission_is_checked_on_startup() {
+        let dir = tmp("gantung");
+        let j = Journal::new(dir.clone());
+        j.begin_simpan(&data_kirim(), "123").unwrap(); // lalu aplikasi mati
+        let hari_ini = chrono::Local::now().date_naive();
+        assert_eq!(j.gantung(hari_ini).len(), 1);
+        assert_eq!(j.gantung(hari_ini + chrono::Duration::days(2)).len(), 0, "tanggal sudah lewat");
+        let (api, h) = server(vec![ok200(SUDAH)]).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        cek_gantung(api, j.clone(), tx).await;
+        let Some(Event::Kabar(k)) = rx.recv().await else { panic!() };
+        assert!(k.contains("BUDI") && k.contains("SUDAH MASUK"), "{k}");
+        assert_eq!(h.await.unwrap(), ["/booking/findPasien"]);
+        assert!(j.gantung(hari_ini).is_empty(), "tidak dicek dua kali");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -628,13 +856,13 @@ mod tests {
                 .to_vec()
         };
         assert_eq!(j.pernah_kirim(&data("04-01-2027")), None);
-        j.begin_simpan(&data("04-01-2027")).unwrap(); // tanpa respons: hasil tidak jelas
-        assert!(!j.pernah_kirim(&data("04-01-2027")).unwrap().berhasil);
+        j.begin_simpan(&data("04-01-2027"), "1").unwrap(); // tanpa respons: hasil tidak jelas
+        assert_eq!(j.pernah_kirim(&data("04-01-2027")).unwrap().hasil, "hasilnya tidak jelas");
         assert_eq!(j.pernah_kirim(&data("05-01-2027")), None);
         tokio::time::sleep(Duration::from_millis(5)).await;
-        let a = j.begin_simpan(&data("04-01-2027")).unwrap();
+        let a = j.begin_simpan(&data("04-01-2027"), "1").unwrap();
         a.save_response(SUKSES.as_bytes()).unwrap();
-        assert!(j.pernah_kirim(&data("04-01-2027")).unwrap().berhasil);
+        assert_eq!(j.pernah_kirim(&data("04-01-2027")).unwrap().hasil, "BERHASIL");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -645,10 +873,16 @@ mod tests {
         let api = Api::new(&format!("http://{}", l.local_addr().unwrap())).unwrap();
         let dir = tmp("dry");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let p = Prepared { summary: vec![], payload: vec![("nopasien".into(), "100001".into())], ..Default::default() };
+        let p = Prepared {
+            summary: vec![("Nama Pasien", "BUDI".into()), ("Dokter", "dr. A (18:30:00 - 21:00:00)".into())],
+            ..Default::default()
+        };
         submit(api, Journal::new(dir.clone()), p, true, tx).await;
-        let Some(Event::Done { ok: true, text, .. }) = rx.recv().await else { panic!() };
-        assert!(text.contains("TIDAK dikirim") && text.contains("nopasien=100001"), "{text}");
+        let Some(Event::Done { ok: true, text, pdf: Some(pdf) }) = rx.recv().await else { panic!() };
+        assert!(text.starts_with("UJI COBA BERHASIL") && text.contains("tidak ada yang dikirim"), "{text}");
+        assert!(text.contains("BUDI") && text.contains(": dr. A\n"), "{text}");
+        assert_eq!(text.lines().filter(|l| qr::is_qr_line(l)).count(), 15, "{text}");
+        assert!(String::from_utf8_lossy(&std::fs::read(&pdf).unwrap()).contains("BUKAN BOOKING ASLI"));
         assert!(l.accept().is_err(), "dry-run tidak boleh membuat koneksi");
         assert!(!dir.join("simpan").exists());
         std::fs::remove_dir_all(dir).unwrap();
@@ -661,7 +895,7 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.set_nonblocking(true).unwrap();
         let api = Api::new(&format!("http://{}", l.local_addr().unwrap())).unwrap();
-        let (ok, text, _) = send_simpan(&api, &Journal::new(file.clone()), &[]).await;
+        let (ok, text, _) = send_simpan(&api, &Journal::new(file.clone()), &[], "", &tx()).await;
         assert!(!ok && text.contains("TIDAK dikirim"), "{text}");
         assert!(l.accept().is_err(), "request tidak boleh dibuat");
         std::fs::remove_file(file).unwrap();
@@ -677,6 +911,7 @@ mod tests {
         assert!(validate_date("10-12-2026", w).is_err());
         assert!(validate_date("2026-11-30", w).is_err());
         assert!(validate_date("10-12-2026", None).is_ok());
+        assert_eq!(tanggal_panjang(NaiveDate::from_ymd_opt(2027, 1, 4).unwrap()), "Senin, 4 Januari 2027");
         assert_eq!(hari(NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()), "Senin");
     }
 }

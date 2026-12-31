@@ -79,8 +79,8 @@ fn help(app: &App) -> Vec<(&'static str, &'static str)> {
         }
         Screen::Running => vec![("Esc", "batal & kembali")],
         Screen::Submitting => vec![("", "Jangan ditutup, menunggu jawaban server RS…")],
-        Screen::Confirm if app.ask_submit => vec![("y", "ya, kirim"), ("n/Esc", "batal")],
-        Screen::Confirm if app.dry_run => vec![("Enter", "selesaikan uji coba"), ("Esc", "kembali"), ("q", "keluar")],
+        Screen::Confirm if app.ask_submit => vec![("y", "ya, sudah benar"), ("n", "ubah tanggal/jam"), ("Esc", "kembali")],
+        Screen::Confirm if app.dry_run => vec![("Enter", "lanjut"), ("Esc", "kembali"), ("q", "keluar")],
         Screen::Confirm => vec![("Enter", "kirim ke RS"), ("Esc", "kembali"), ("q", "keluar")],
         Screen::Result => {
             let mut v = Vec::new();
@@ -202,6 +202,8 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App) {
         lines.push(Line::from(format!("! {e}").red().bold()));
     } else if let Some(n) = &app.notice {
         lines.push(Line::from(n.clone().green()));
+    } else {
+        lines.extend(app.kabar.iter().map(|k| Line::from(format!("! {k}").yellow().bold())));
     }
     let block = Block::bordered().border_type(BorderType::Rounded).title(" Pendaftaran ");
     f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), top);
@@ -412,38 +414,54 @@ fn draw_submit_prompt(f: &mut Frame, area: Rect, app: &App) {
             .map(|(_, v)| v.clone())
             .unwrap_or_default()
     };
+    // Tanggal dan jam paling menonjol: di sinilah salah pencet paling merugikan.
+    let warna = if app.dry_run { Color::Yellow } else { Color::Red };
+    let tgl = app.prepared.as_ref().and_then(|p| p.payload.iter().find(|(k, _)| k == "tglreg"));
+    let tanggal = tgl
+        .and_then(|(_, v)| parse::parse_date(v))
+        .map_or_else(|| get("Tgl. Pelayanan"), flow::tanggal_panjang);
+    let dokter = get("Dokter");
+    let jam = parse::dokter_jam(&dokter).map_or("-".into(), |(a, b)| format!("{a} - {b}"));
+    let besar = Style::new().bold().fg(Color::Black).bg(Color::Cyan);
     let mut lines = vec![
-        Line::from("Kirim pendaftaran ini ke RS?".bold()),
+        Line::from("Tanggal dan jam sudah benar?".bold()),
         Line::from(""),
-        Line::from(format!("{} · {}", get("Nama Pasien"), get("Tgl. Pelayanan"))),
-        Line::from(get("Dokter")),
+        Line::styled(format!("  {tanggal}  "), besar),
+        Line::styled(format!("  Jam {jam}  "), besar),
+        Line::from(""),
+        Line::from(format!("{} · {}", get("Nama Pasien"), get("Poli Tujuan"))),
+        Line::from(parse::dokter_name(&dokter)),
         Line::from(""),
     ];
     if let Some(p) = &app.pernah {
-        let hasil = if p.berhasil { "BERHASIL" } else { "hasilnya tidak jelas" };
+        let hasil = p.hasil;
         lines.push(Line::from(
             format!("! Data ini sudah pernah dikirim ({}), {hasil}. Kirim lagi bisa jadi dobel.", p.waktu).yellow().bold(),
         ));
         lines.push(Line::from(""));
     }
-    lines.push(Line::from("Pendaftaran sungguhan. Aplikasi ini tidak bisa membatalkannya.".red()));
+    lines.push(Line::from(if app.dry_run {
+        "Uji coba: tidak ada yang dikirim ke RS.".yellow()
+    } else {
+        "Pendaftaran sungguhan. Aplikasi ini tidak bisa membatalkannya.".red()
+    }));
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled(" y ", Style::new().bold().fg(Color::Black).bg(Color::Green)),
-        " ya, kirim    ".into(),
+        Span::raw(if app.dry_run { " ya, lanjut    " } else { " ya, kirim    " }),
         Span::styled(" n ", Style::new().bold().fg(Color::Black).bg(Color::Red)),
-        " batal".into(),
+        " ubah tanggal/jam".into(),
     ]));
 
     let w = 70.min(area.width);
-    let h = (lines.len() as u16 + 4).min(area.height);
+    let h = (lines.len() as u16 + 2 + u16::from(app.pernah.is_some())).min(area.height);
     let [v] = Layout::vertical([Constraint::Length(h)]).flex(Flex::Center).areas(area);
     let [popup] = Layout::horizontal([Constraint::Length(w)]).flex(Flex::Center).areas(v);
     f.render_widget(Clear, popup);
     let block = Block::bordered()
         .border_type(BorderType::Double)
-        .border_style(Style::new().fg(Color::Red))
-        .title(" Kirim Sungguhan ");
+        .border_style(Style::new().fg(warna))
+        .title(if app.dry_run { " Konfirmasi Uji Coba " } else { " Konfirmasi Kirim ke RS " });
     f.render_widget(
         Paragraph::new(lines).block(block).wrap(Wrap { trim: true }).alignment(ratatui::layout::Alignment::Center),
         popup,
@@ -458,7 +476,11 @@ fn draw_result(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::bordered().border_type(BorderType::Rounded).title(" Proses ");
     f.render_widget(Paragraph::new(step_lines(app)).block(block), top);
 
-    let (title, color) = if *ok { (" Hasil ", Color::Green) } else { (" Gagal ", Color::Red) };
+    let (title, color) = match (*ok, app.dry_run) {
+        (true, true) => (" Hasil Uji Coba ", Color::Yellow),
+        (true, false) => (" Hasil ", Color::Green),
+        (false, _) => (" Gagal ", Color::Red),
+    };
     let mut lines: Vec<Line> = text
         .lines()
         .map(|l| {
@@ -582,15 +604,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_real_send_asks_and_esc_never_quits() {
+    async fn only_y_sends_and_esc_never_quits() {
         let mut a = app();
-        a.prepared = Some(Prepared { summary: vec![("Nama Pasien", "BUDI".into())], payload: vec![], ..Default::default() });
+        a.prepared = Some(Prepared {
+            summary: vec![("Dokter", "dr. A (18:30:00 - 21:00:00)".into())],
+            payload: vec![("tglreg".into(), "04-01-2027".into())],
+            ..Default::default()
+        });
         a.screen = Screen::Confirm;
         a.dry_run = false;
         press(&mut a, KeyCode::Enter);
         assert!(a.ask_submit && a.screen == Screen::Confirm);
         let s = screen(&a, 80, 24);
-        assert!(s.contains("KIRIM ASLI") && s.contains("Kirim pendaftaran ini ke RS?"), "{s}");
+        assert!(s.contains("KIRIM ASLI") && s.contains("Tanggal dan jam sudah benar?"), "{s}");
+        assert!(s.contains("Senin, 4 Januari 2027") && s.contains("Jam 18:30 - 21:00"), "{s}");
         press(&mut a, KeyCode::Enter); // Enter dobel tidak boleh mengirim
         assert!(a.ask_submit && a.screen == Screen::Confirm);
         for _ in 0..4 {
@@ -602,6 +629,15 @@ mod tests {
         a.screen = Screen::Confirm;
         a.dry_run = true;
         press(&mut a, KeyCode::Enter);
+        assert!(a.ask_submit && screen(&a, 80, 24).contains("tidak ada yang dikirim"));
+        a.field = Field::Mode;
+        press(&mut a, KeyCode::Char('n'));
+        assert!(a.screen == Screen::Form && a.field == Field::Date);
+
+        a.prepared = Some(Prepared::default());
+        a.screen = Screen::Confirm;
+        press(&mut a, KeyCode::Enter);
+        press(&mut a, KeyCode::Char('y'));
         assert!(a.screen == Screen::Submitting);
     }
 
@@ -628,7 +664,7 @@ mod tests {
         a.screen = Screen::Confirm;
         a.dry_run = false;
         a.ask_submit = true;
-        a.pernah = Some(crate::journal::PernahKirim { waktu: "2027-01-01_080000.000".into(), berhasil: false });
+        a.pernah = Some(crate::journal::PernahKirim { waktu: "2027-01-01_080000.000".into(), hasil: "hasilnya tidak jelas" });
         let s = screen(&a, 80, 24);
         assert!(s.contains("sudah pernah dikirim") && s.contains("ya, kirim"), "{s}");
     }

@@ -13,10 +13,23 @@ pub struct Journal {
     dir: PathBuf,
 }
 
+/// Baris tambahan di file request; bukan bagian dari data yang dikirim.
+const KEY: &str = "_key";
+const CEK_TERDAFTAR: &str = "terdaftar";
+const CEK_BELUM: &str = "belum";
+
+/// Pengiriman yang terputus: ada data terkirim, tapi tidak ada respons maupun hasil cek.
+pub struct Gantung {
+    pub arsip: Arsip,
+    pub data: Vec<(String, String)>,
+    pub key: String,
+}
+
 /// Arsip satu pengiriman `booking/simpan`.
 pub struct Arsip {
     pub request: PathBuf,
     pub response: PathBuf,
+    cek: PathBuf,
 }
 
 impl Journal {
@@ -50,16 +63,31 @@ impl Journal {
         Ok(())
     }
 
+    /// Kartu PDF uji coba, selalu di file yang sama supaya tidak menumpuk.
+    pub fn save_contoh(&self, data: &[u8]) -> Result<PathBuf> {
+        let dir = self.dir.join("uji-coba");
+        create_dir(&dir)?;
+        let path = dir.join("CONTOH.pdf");
+        if path.exists() {
+            std::fs::remove_file(&path).with_context(|| format!("gagal mengganti {}", path.display()))?;
+        }
+        write_new(&path, data)?;
+        Ok(path)
+    }
+
     /// Catat data yang akan dikirim. Harus berhasil sebelum request dibuat.
-    pub fn begin_simpan(&self, payload: &[(String, String)]) -> Result<Arsip> {
+    /// `key` = nomor pencarian pasien, dipakai bila hasilnya harus dicek belakangan.
+    pub fn begin_simpan(&self, payload: &[(String, String)], key: &str) -> Result<Arsip> {
         let dir = self.dir.join("simpan");
         create_dir(&dir)?;
         let id = Local::now().format("%Y-%m-%d_%H%M%S%.3f");
         let arsip = Arsip {
             request: dir.join(format!("{id}_request.txt")),
             response: dir.join(format!("{id}_response.html")),
+            cek: dir.join(format!("{id}_cek.txt")),
         };
-        let body: String = payload.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        let mut body: String = payload.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        body.push_str(&format!("{KEY}={key}\n"));
         write_new(&arsip.request, body.as_bytes())?;
         self.try_log("INFO", &format!("SIMPAN mengirim, data: {}", arsip.request.display()))?;
         Ok(arsip)
@@ -70,7 +98,7 @@ impl Journal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PernahKirim {
     pub waktu: String,
-    pub berhasil: bool,
+    pub hasil: &'static str,
 }
 
 impl Journal {
@@ -93,11 +121,50 @@ impl Journal {
             })
             .map(|(id, _)| id)
             .max()?;
-        let html = std::fs::read(self.dir.join("simpan").join(format!("{id}_response.html"))).unwrap_or_default();
-        Some(PernahKirim {
-            berhasil: crate::parse::parse_booking(&String::from_utf8_lossy(&html)).is_some(),
-            waktu: id,
-        })
+        let baca = |akhiran: &str| {
+            let b = std::fs::read(self.dir.join("simpan").join(format!("{id}{akhiran}"))).unwrap_or_default();
+            String::from_utf8_lossy(&b).into_owned()
+        };
+        let cek = baca("_cek.txt");
+        let hasil = if crate::parse::parse_booking(&baca("_response.html")).is_some()
+            || cek.starts_with(CEK_TERDAFTAR)
+        {
+            "BERHASIL"
+        } else if cek.starts_with(CEK_BELUM) {
+            "menurut RS belum terdaftar"
+        } else {
+            "hasilnya tidak jelas"
+        };
+        Some(PernahKirim { hasil, waktu: id })
+    }
+
+    /// Pengiriman terputus yang tanggal pelayanannya belum lewat.
+    pub fn gantung(&self, hari_ini: chrono::NaiveDate) -> Vec<Gantung> {
+        let dir = self.dir.join("simpan");
+        let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+        rd.flatten()
+            .filter_map(|e| {
+                let nama = e.file_name().to_string_lossy().into_owned();
+                let id = nama.strip_suffix("_request.txt")?;
+                let arsip = Arsip {
+                    request: e.path(),
+                    response: dir.join(format!("{id}_response.html")),
+                    cek: dir.join(format!("{id}_cek.txt")),
+                };
+                if arsip.response.exists() || arsip.cek.exists() {
+                    return None;
+                }
+                let isi = std::fs::read_to_string(e.path()).ok()?;
+                let mut data: Vec<(String, String)> = isi
+                    .lines()
+                    .filter_map(|l| l.split_once('='))
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+                let key = data.remove(data.iter().position(|(k, _)| k == KEY)?).1;
+                let tgl = &data.iter().find(|(k, _)| k == "tglreg")?.1;
+                (crate::parse::parse_date(tgl)? >= hari_ini).then_some(Gantung { arsip, data, key })
+            })
+            .collect()
     }
 }
 
@@ -105,6 +172,12 @@ impl Arsip {
     /// Simpan respons mentah apa adanya, sebelum diparsing.
     pub fn save_response(&self, body: &[u8]) -> Result<()> {
         write_new(&self.response, body)
+    }
+
+    /// Catat hasil pengecekan ke RS untuk pengiriman yang hasilnya tidak jelas.
+    pub fn save_cek(&self, terdaftar: bool, pesan: &str) -> Result<()> {
+        let status = if terdaftar { CEK_TERDAFTAR } else { CEK_BELUM };
+        write_new(&self.cek, format!("{status}\n{pesan}\n").as_bytes())
     }
 
     /// Simpan kartu booking PDF di sebelah respons mentahnya.

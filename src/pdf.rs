@@ -21,7 +21,8 @@ const ALUR: [&str; 4] = [
 ];
 
 /// Kartu Tanda Booking satu halaman A4, isinya mengikuti kartu di web RS.
-pub fn kartu(b: &Booking) -> Result<Vec<u8>> {
+/// `contoh` memberi tanda besar supaya kartu uji coba tidak dikira bukti asli.
+pub fn kartu(b: &Booking, contoh: bool) -> Result<Vec<u8>> {
     let (n, gelap) = qr::modules(&b.qr).ok_or_else(|| anyhow!("QR gagal dibuat"))?;
     let mut c = Content::new();
 
@@ -73,6 +74,10 @@ pub fn kartu(b: &Booking) -> Result<Vec<u8>> {
         c.move_to(KIRI, g).line_to(KANAN, g);
     }
     c.stroke();
+    if contoh {
+        c.set_fill_rgb(0.8, 0.0, 0.0);
+        teks(&mut c, "F2", 24.0, KIRI, bawah - 36.0, "CONTOH - BUKAN BOOKING ASLI");
+    }
 
     let [katalog, pages, page, isi, f1, f2] = [1, 2, 3, 4, 5, 6].map(Ref::new);
     let mut pdf = Pdf::new();
@@ -147,7 +152,9 @@ mod tests {
     fn kartu_without_rows_still_has_kode() {
         let b = Booking { kode: "ABCDEF".into(), antrian: "14".into(), qr: "@ABCDEF".into(), rows: vec![] };
         let has = |pdf: &[u8], s: &str| pdf.windows(s.len()).any(|w| w == s.as_bytes());
-        let pdf = kartu(&b).unwrap();
+        let pdf = kartu(&b, false).unwrap();
         assert!(pdf.starts_with(b"%PDF-") && has(&pdf, "(ABCDEF)") && has(&pdf, "(14)"));
+        assert!(!has(&pdf, "BUKAN BOOKING ASLI"));
+        assert!(has(&kartu(&b, true).unwrap(), "BUKAN BOOKING ASLI"));
     }
 }

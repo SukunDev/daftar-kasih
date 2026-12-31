@@ -90,6 +90,9 @@ pub struct App {
     /// Jam mulai praktik yang dipilih di form ("HH:MM"), kosong = belum ada.
     pub jam: String,
     pub notice: Option<String>,
+    /// Kabar pengiriman lama yang terputus; tetap tampil selama aplikasi terbuka.
+    pub kabar: Vec<String>,
+    gantung_dicek: bool,
     pub config_path: PathBuf,
     /// Task `prepare` yang sedang jalan, supaya bisa dibatalkan saat kembali ke form.
     task: Option<tokio::task::JoinHandle<()>>,
@@ -117,6 +120,8 @@ impl App {
             polis: Vec::new(),
             penjamins: Vec::new(),
             jadwal: HashMap::new(),
+            kabar: Vec::new(),
+            gantung_dicek: false,
             tgl_manual: false,
             jam: String::new(),
             notice: first_run.then(|| {
@@ -178,6 +183,9 @@ impl App {
             Event::Session(window) => {
                 self.window = window;
                 self.session_ready = true;
+                if !std::mem::replace(&mut self.gantung_dicek, true) {
+                    tokio::spawn(flow::cek_gantung(self.api.clone(), self.journal.clone(), self.tx.clone()));
+                }
                 // Geser default (besok) ke dalam window kalau perlu.
                 if let (Some((s, e)), Some(d), false) = (window, parse::parse_date(&self.input), in_run) {
                     self.input = d.clamp(s, e).format(DATE_FMT).to_string();
@@ -185,6 +193,7 @@ impl App {
                 self.refresh_slots();
                 self.refresh_editor();
             }
+            Event::Kabar(k) => self.kabar.push(k),
             Event::Options { polis, penjamins } => {
                 self.polis = polis;
                 self.penjamins = penjamins;
@@ -306,20 +315,27 @@ impl App {
             }
             // Request simpan tidak dibatalkan di tengah jalan; tunggu hasilnya.
             Screen::Submitting => {}
-            // Kirim asli dua langkah: Enter membuka popup, `y` baru mengirim.
+            // Dua langkah: Enter membuka popup tanggal & jam, hanya `y` yang melanjutkan.
             Screen::Confirm if self.ask_submit => match k.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.ask_submit = false;
                     self.kirim();
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.ask_submit = false,
+                // Tanggal/jam salah: langsung ke tempat mengubahnya.
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.back_to_form();
+                    self.field = Field::Date;
+                }
+                KeyCode::Esc => self.ask_submit = false,
                 _ => {}
             },
             Screen::Confirm => match k.code {
-                // Uji coba tidak mengirim apa pun, jadi tidak perlu ditanya lagi.
-                KeyCode::Enter if self.dry_run => self.kirim(),
                 KeyCode::Enter => {
-                    self.pernah = self.prepared.as_ref().and_then(|p| self.journal.pernah_kirim(&p.payload));
+                    self.pernah = self
+                        .prepared
+                        .as_ref()
+                        .filter(|_| !self.dry_run)
+                        .and_then(|p| self.journal.pernah_kirim(&p.payload));
                     self.ask_submit = true;
                 }
                 KeyCode::Left | KeyCode::Right => {
