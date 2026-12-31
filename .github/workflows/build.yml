@@ -1,0 +1,70 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: ${{ matrix.nama }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ubuntu-22.04: glibc lama, supaya jalan di lebih banyak distro.
+          - { nama: linux-x64, os: ubuntu-22.04 }
+          # crt-static: tidak perlu memasang Visual C++ Redistributable.
+          - { nama: windows-x64, os: windows-latest, rustflags: "-C target-feature=+crt-static" }
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+
+      - name: Kemas (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/daftar-kasih
+          cp target/release/daftar-kasih README.md config.example.toml dist/daftar-kasih/
+          tar -C dist -czf daftar-kasih-linux-x64.tar.gz daftar-kasih
+
+      - name: Kemas (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/release/daftar-kasih.exe, README.md, config.example.toml -DestinationPath daftar-kasih-windows-x64.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: daftar-kasih-${{ matrix.nama }}
+          path: daftar-kasih-*-x64.*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Daftar Kasih $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
