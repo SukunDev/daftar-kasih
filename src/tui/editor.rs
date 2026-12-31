@@ -61,6 +61,10 @@ pub struct Editor {
     pub tanggallahir: String,
     pub notelp: String,
     pub err: Option<String>,
+    /// Ada perubahan yang belum disimpan.
+    pub dirty: bool,
+    /// Esc sudah ditekan sekali; Esc berikutnya membuang perubahan.
+    pub ask_discard: bool,
 }
 
 impl Editor {
@@ -76,6 +80,8 @@ impl Editor {
             tanggallahir: String::new(),
             notelp: String::new(),
             err: None,
+            dirty: false,
+            ask_discard: false,
         }
     }
 
@@ -91,6 +97,8 @@ impl Editor {
             tanggallahir: p.tanggallahir.clone(),
             notelp: p.notelp.clone().unwrap_or_default(),
             err: None,
+            dirty: false,
+            ask_discard: false,
         }
     }
 
@@ -114,30 +122,34 @@ impl Editor {
         }
     }
 
-    /// Validasi lalu ubah jadi (nama, Profile).
-    pub fn build(&self, existing: &[(String, Profile)]) -> Result<(String, Profile), String> {
+    /// Validasi lalu ubah jadi (nama, Profile). Error menyebut field yang perlu dilengkapi.
+    pub fn build(&self, existing: &[(String, Profile)]) -> Result<(String, Profile), (EField, String)> {
         let name = self.name.trim();
         if name.is_empty() {
-            return Err("Nama profil wajib diisi".into());
+            return Err((EField::Name, "Nama profil wajib diisi".into()));
         }
         let taken = existing.iter().any(|(n, _)| n == name);
         if taken && self.original.as_deref() != Some(name) {
-            return Err(format!("Profil '{name}' sudah ada"));
+            return Err((EField::Name, format!("Profil '{name}' sudah ada")));
         }
         if self.idbagian.is_empty() {
-            return Err("Pilih poli".into());
+            return Err((EField::Poli, "Pilih poli".into()));
         }
         if self.dokter.trim().is_empty() {
-            return Err("Pilih dokter dengan ←/→".into());
+            return Err((EField::Dokter, "Pilih dokter dengan ←/→".into()));
         }
         if self.idpenjamin.is_empty() {
-            return Err("Pilih penjamin".into());
+            return Err((EField::Penjamin, "Pilih penjamin".into()));
         }
         if self.key.trim().is_empty() {
-            return Err("No. BPJS / RM / NIK wajib diisi".into());
+            return Err((EField::Key, "No. BPJS / RM / NIK wajib diisi".into()));
         }
-        if parse::parse_date(&self.tanggallahir).is_none() {
-            return Err("Tgl. lahir harus dd-mm-yyyy".into());
+        match parse::parse_date(&self.tanggallahir) {
+            None => return Err((EField::Lahir, "Isi tanggal lahir lengkap: tanggal, bulan, tahun".into())),
+            Some(d) if d > chrono::Local::now().date_naive() => {
+                return Err((EField::Lahir, "Tanggal lahir tidak boleh di masa depan".into()));
+            }
+            Some(_) => {}
         }
         let notelp = self.notelp.trim();
         Ok((
@@ -192,6 +204,21 @@ pub fn cycle_name(names: &[String], current: &str, delta: isize) -> Option<Strin
     Some(names[i as usize].clone())
 }
 
+/// Lompat ke pilihan berikutnya yang salah satu katanya diawali huruf `c`
+/// (gelar "dr."/"drg." diabaikan).
+pub fn jump(labels: &[String], current: Option<usize>, c: char) -> Option<usize> {
+    let n = labels.len();
+    let c = c.to_lowercase().next()?;
+    let start = current.map_or(0, |i| i + 1);
+    (0..n).map(|k| (start + k) % n).find(|&i| {
+        labels[i]
+            .to_lowercase()
+            .split_whitespace()
+            .filter(|w| !matches!(*w, "dr." | "drg."))
+            .any(|w| w.starts_with(c))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,12 +245,24 @@ mod tests {
     }
 
     #[test]
+    fn jump_by_letter() {
+        let v = ["BEDAH", "BEDAH MULUT", "drg. Dina", "dr. Mira"].map(String::from);
+        assert_eq!(jump(&v, None, 'b'), Some(0));
+        assert_eq!(jump(&v, Some(0), 'B'), Some(1));
+        assert_eq!(jump(&v, Some(1), 'b'), Some(0));
+        assert_eq!(jump(&v, Some(1), 'm'), Some(3));
+        assert_eq!(jump(&v, None, 'd'), Some(2));
+        assert_eq!(jump(&v, None, 'z'), None);
+        assert_eq!(jump(&[], None, 'a'), None);
+    }
+
+    #[test]
     fn build_validates() {
         let existing = vec![("a".to_string(), Editor::new_profile().build_unchecked())];
         let mut e = Editor::new_profile();
         assert!(e.build(&existing).is_err());
         e.name = "a".into();
-        assert_eq!(e.build(&existing).unwrap_err(), "Profil 'a' sudah ada");
+        assert_eq!(e.build(&existing).unwrap_err(), (EField::Name, "Profil 'a' sudah ada".to_string()));
         e.name = "b".into();
         e.idbagian = "62".into();
         e.dokter = "Theo".into();

@@ -2,3 +2,5 @@
 config.toml
 # berisi cookie sesi & data pribadi pasien
 flow.txt
+# riwayat & arsip pendaftaran (data pasien)
+/logs

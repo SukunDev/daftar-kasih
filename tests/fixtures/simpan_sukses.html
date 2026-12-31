@@ -1,0 +1,77 @@
+<h3 class="block form-section">Kode Booking Anda</h3>
+<div class="row" style="text-align: center;">
+    <label class="col-md-3"><img src="https://chart.googleapis.com/chart?chs=250x250&cht=qr&chl=@ABCDEF&choe=UTF-8" style="width: 170px;height: 170px;" /> </label>
+	<div class="col-md-3" style="margin-top:17px">
+        <b style="font-size:24px">No. Antrian : 14 </b><br/>
+        <b style="font-size:24px">ABCDEF </b><br/>
+		<i>30/11/2026</i><br>
+		<a href="javascript:;" class="btn green button" id="print" onclick="window.frames['print_frame'].document.body.innerHTML = $('#kartuPendaftaran').html() ;window.frames['print_frame'].window.print();">Cetak</a>  
+	    <a href="javascript:;" class="btn red button" onclick="swal('Pendaftaran Selesai', 'Terimakasih telah menggunakan fasilitas pendaftaran online kami', 'success');setTimeout(function(){ window.location.reload() }, 1500);">Tutup</a>    		
+    </div>
+</div>
+<iframe name="print_frame" style="display: none;">
+</iframe>
+<div  id="kartuPendaftaran" style="display:none">
+	<table align="center" style="border:1px solid #02b35e;font-family:arial;font-size:18px" width="95%">
+			<tr>
+				<td width="20%" style="border-bottom:solid 1px #02b35e;padding: 10px;">
+					<img src="https://pendaftaran.rsusebeningkasih.com/assets/images/logo.png" style="width:100%;height:auto;padding-bottom:10px">
+				</td>
+				<td colspan="2" style="border-bottom:solid 1px #02b35e;padding: 10px;"><h1>Kartu Tanda Booking</h1></td>
+			</tr>
+			<tr>
+				<td rowspan="8">
+					<img src="https://chart.googleapis.com/chart?chs=200x200&cht=qr&chl=@ABCDEF&choe=UTF-8" title="" />
+				</td>
+				<td valign="top" style="height:10px;" width="20%">No. Antrian</td>
+				<td valign="top">: 14</td>
+			</tr>
+			<tr>
+				<td valign="top" style="height:10px;" width="20%">No. Booking</td>
+				<td valign="top">: ABCDEF</td>
+			</tr>
+			<tr>
+				<td valign="top" style="height:10px;" width="20%">No. RM</td>
+				<td valign="top">: 100001</td>
+			</tr>
+						<tr>
+				<td valign="top" style="height:10px;" width="20%">No. Kartu BPJS</td>
+				<td valign="top">: 0001234567890</td>
+			</tr>
+			<tr>
+				<td valign="top" style="height:10px;">Nama Pasien </td>
+				<td valign="top">: PASIEN CONTOH</td>
+			</tr>
+			<tr>
+				<td valign="top"  style="height:10px;">Untuk Tanggal</td>
+				<td valign="top">: 30-11-2026</td>
+			</tr>
+			<tr>
+				<td valign="top"  style="height:10px;">Poli</td>
+				<td valign="top">: PENYAKIT DALAM</td>
+			</tr>
+			<tr>
+				<td valign="top" style="height:10px;">Dokter</td>
+				<td valign="top">: dr. Dokter Contoh, Sp.PD</td>
+			</tr>
+			<tr>
+				<td colspan="3" style="border-top:solid 1px #02b35e;padding: 10px;font-size:14px">
+					<b>Alur di bawah ini khusus untuk pendaftar online melalui Web </b>
+				<ul>
+					<li>
+						Kunjungi Anjungan Cetak Mandiri di RSU Sebening Kasih
+					</li>
+					<li>
+						Masukan Kode Booking berupa 6 digit huruf yang di dapat saat melakukan booking di hari sebelumnya
+					</li>
+					<li>
+						Setelah data Muncul, Klik tombol cetak, Maka akan tercetak Tiket dan Label
+					</li>
+					<li>
+						Untuk bantuan, silahkan hubungi bagian informasi.
+					</li>
+				</ul>
+				</td>
+			<tr>
+	</table>
+ </div>

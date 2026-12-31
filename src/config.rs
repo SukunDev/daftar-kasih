@@ -16,6 +16,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct Retry {
     pub attempts: u32,
     pub delay_ms: u64,
@@ -125,8 +126,32 @@ pub fn save_profile(path: &Path, name: &str, p: &Profile, old_name: Option<&str>
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, doc.to_string()).with_context(|| format!("gagal menulis {}", path.display()))?;
-    Ok(())
+    write_atomic(path, &doc.to_string()).with_context(|| format!("gagal menulis {}", path.display()))
+}
+
+/// Tulis ke file sementara lalu rename, supaya profil lama tidak hilang bila proses mati
+/// atau disk penuh di tengah penulisan. Izin 0600 karena berisi data pasien.
+fn write_atomic(path: &Path, data: &str) -> Result<()> {
+    use std::io::Write;
+    // Ikuti symlink: yang diganti file aslinya, bukan tautannya.
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let tmp = target.with_extension(format!("tmp{}", std::process::id()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let res = (|| -> Result<()> {
+        let mut f = o.open(&tmp)?;
+        f.write_all(data.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Set nilai string tapi pertahankan komentar inline (`key = "x"  # komentar`).
@@ -168,6 +193,12 @@ mod tests {
     }
 
     #[test]
+    fn partial_retry_uses_defaults() {
+        let c: Config = toml::from_str("[retry]\nattempts = 2").unwrap();
+        assert_eq!((c.retry.attempts, c.retry.delay_ms), (2, 1500));
+    }
+
+    #[test]
     fn save_add_edit_rename_keeps_comments() {
         let dir = std::env::temp_dir().join(format!("sk-cfg-{}", std::process::id()));
         let path = dir.join("config.toml");
@@ -194,6 +225,7 @@ mod tests {
         assert!(!cfg.profiles.contains_key("a"));
         assert_eq!(cfg.profiles["a2"].dokter, "Z");
         assert_eq!(cfg.profiles["b"].dokter, "Y");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "file sementara tertinggal");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

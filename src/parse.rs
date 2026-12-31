@@ -13,22 +13,39 @@ pub struct Opt {
 }
 
 static OPTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)<option\b[^>]*?\bvalue\s*=\s*['"]([^'"]*)['"][^>]*>(.*?)</option>"#).unwrap()
+    Regex::new(r"(?is)<option\b([^>]*)>(.*?)</option>").unwrap()
 });
+static VALUE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)(?:^|\s)value\s*=\s*['"]([^'"]*)['"]"#).unwrap());
 static TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").unwrap());
 static ANCHOR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<a\b.*?</a>").unwrap());
 static BR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)<br\s*/?>|</p>|</div>|</h\d>|</li>").unwrap());
 
-/// Ambil semua `<option>` yang value-nya tidak kosong.
+/// Ambil semua `<option>` yang value-nya tidak kosong. Seperti di browser, option tanpa
+/// atribut `value` memakai teksnya sebagai value (format `norujukan` dari findPasien).
 pub fn parse_options(html: &str) -> Vec<Opt> {
     OPTION_RE
         .captures_iter(html)
         .filter_map(|c| {
-            let value = c[1].trim().to_string();
-            (!value.is_empty()).then(|| Opt { value, label: strip_html(&c[2]) })
+            let label = strip_html(&c[2]);
+            let value = match VALUE_RE.captures(&c[1]) {
+                Some(v) => v[1].trim().to_string(),
+                None => label.clone(),
+            };
+            (!value.is_empty()).then_some(Opt { value, label })
         })
         .collect()
+}
+
+/// Seperti `parse_options`, tapi halaman error (tanpa `<option>` sama sekali) jadi `Err`
+/// supaya tidak disangka "tidak ada jadwal".
+pub fn parse_options_checked(html: &str) -> anyhow::Result<Vec<Opt>> {
+    if !html.to_ascii_lowercase().contains("<option") {
+        let text = strip_html(html);
+        anyhow::bail!("jawaban server tidak dikenali: {}", truncate(text.lines().next().unwrap_or("kosong"), 120));
+    }
+    Ok(parse_options(html))
 }
 
 /// Window tanggal pendaftaran dari konfigurasi datepicker `#tglreg` di halaman utama.
@@ -37,7 +54,8 @@ pub fn parse_window(home: &str) -> Option<(NaiveDate, NaiveDate)> {
         let re = Regex::new(&format!(r#"{key}\s*:\s*["'](\d{{2}}-\d{{2}}-\d{{4}})["']"#)).ok()?;
         NaiveDate::parse_from_str(&re.captures(home)?[1], DATE_FMT).ok()
     };
-    Some((get("startDate")?, get("endDate")?))
+    let (s, e) = (get("startDate")?, get("endDate")?);
+    (s <= e).then_some((s, e))
 }
 
 /// "dr. X, Sp.PD (18:00:00 - 20:00:00)" -> "dr. X, Sp.PD" (jam praktik dibuang).
@@ -113,12 +131,18 @@ pub fn strip_html(html: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+        .replace("&#039;", "'")
         .replace("&amp;", "&");
     s.lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|l| bersih(&l.split_whitespace().collect::<Vec<_>>().join(" ")))
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Buang karakter kontrol (mis. escape terminal) dari teks server.
+pub fn bersih(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// Hasil `booking/findPasien`.
@@ -154,7 +178,7 @@ pub fn parse_find_pasien(body: &str) -> Result<FindPasien, String> {
         format!("respons server bukan JSON: {}", truncate(msg, 160))
     })?;
     let s = |k: &str| match v.get(k) {
-        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::String(s)) => bersih(s.trim()),
         Some(Value::Number(n)) => n.to_string(),
         _ => String::new(),
     };
@@ -165,14 +189,17 @@ pub fn parse_find_pasien(body: &str) -> Result<FindPasien, String> {
         let msg = strip_html(&ANCHOR_RE.replace_all(&s("message"), ""));
         return Ok(FindPasien::AlreadyRegistered(msg));
     }
-    let status = matches!(v.get("status"), Some(Value::Bool(true)))
-        || matches!(v.get("status"), Some(Value::Number(n)) if n.as_i64() == Some(1));
+    let status = v.get("status") == Some(&Value::Bool(true)) || matches!(s("status").as_str(), "1" | "true");
     if code != "200" || !status {
         let msg = if message.is_empty() { format!("code {code}") } else { message };
         return Ok(FindPasien::NotFound(msg));
     }
     Ok(FindPasien::Found(Pasien {
-        rujukan: parse_options(&s("norujukan")),
+        // Teks seperti "Pilih rujukan" bukan nomor; jangan sampai ikut terkirim.
+        rujukan: parse_options(&s("norujukan"))
+            .into_iter()
+            .filter(|o| o.value.contains(|c: char| c.is_ascii_digit()) && !o.value.contains(' '))
+            .collect(),
         nokartu: s("nokartu"),
         nopasien: s("nopasien"),
         namapasien: s("namapasien"),
@@ -182,6 +209,45 @@ pub fn parse_find_pasien(body: &str) -> Result<FindPasien, String> {
         tanggallahir: s("tanggallahir"),
         jeniskelamin: s("jeniskelamin"),
     }))
+}
+
+static ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<td\b[^>]*>([^<]*)</td>\s*<td\b[^>]*>\s*:(.*?)</td>").unwrap()
+});
+static QR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[?&;]chl=([^&"'\s]+)"#).unwrap());
+
+static ANTRIAN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)antrian\s*:?\s*([A-Z]{0,3}-?\d+)").unwrap());
+
+/// Bukti pendaftaran dari respons sukses `booking/simpan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Booking {
+    pub kode: String,
+    pub antrian: String,
+    /// Isi QR code persis seperti di web, mis. "@ABCDEF".
+    pub qr: String,
+    /// Semua baris "label : nilai" di kartu booking, urut sesuai web.
+    pub rows: Vec<(String, String)>,
+}
+
+/// `None` bila respons tidak memuat kode booking, artinya pendaftaran tidak terbukti berhasil.
+pub fn parse_booking(html: &str) -> Option<Booking> {
+    let rows: Vec<(String, String)> = ROW_RE
+        .captures_iter(html)
+        .map(|c| (strip_html(&c[1]), strip_html(&c[2])))
+        .collect();
+    let get = |k: &str| rows.iter().find(|(l, _)| l == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    let qr = QR_RE.captures(html).map(|c| c[1].replace("%40", "@"));
+    // Cadangan bila susunan tabel berubah: kode dari isi QR, antrian dari teks bebas.
+    let kode = Some(get("No. Booking"))
+        .filter(|k| !k.is_empty())
+        .or_else(|| qr.as_deref()?.strip_prefix('@').map(str::to_string))
+        .filter(|k| !k.is_empty())?;
+    let antrian = Some(get("No. Antrian"))
+        .filter(|a| !a.is_empty())
+        .or_else(|| ANTRIAN_RE.captures(&strip_html(html)).map(|c| c[1].to_string()))
+        .unwrap_or_else(|| "?".into());
+    Some(Booking { qr: qr.unwrap_or_else(|| format!("@{kode}")), antrian, kode, rows })
 }
 
 pub fn truncate(s: &str, max: usize) -> String {
@@ -211,6 +277,11 @@ mod tests {
             Opt { value: "1".into(), label: "Umum / Cash".into() },
         ]);
         assert!(parse_options("<option value=''> Pilih Dokter </option>").is_empty());
+        // Tanpa atribut value: teks option jadi value; option kosong tetap dilewati.
+        assert_eq!(parse_options("<option> A1 </option><option selected>B2</option><option></option>"), vec![
+            Opt { value: "A1".into(), label: "A1".into() },
+            Opt { value: "B2".into(), label: "B2".into() },
+        ]);
     }
 
     #[test]
@@ -240,7 +311,7 @@ mod tests {
 
     #[test]
     fn find_pasien_found() {
-        let body = r#"{"code":"200","status":true,"norujukan":"<option value='0000U0000000P000001'>0000U0000000P000001<\/option>","nokartu":"0001234567890","nopasien":"100001","namapasien":"PASIEN CONTOH","nik":"3300000101700001","notelp":"081200000000","alamat":"JL CONTOH 1\/2","tanggallahir":"01-01-1970","jeniskelamin":"P"}"#;
+        let body = r#"{"code":"200","status":true,"norujukan":"<option>0000U0000000P000001<\/option>","nokartu":"0001234567890","nopasien":"100001","namapasien":"PASIEN CONTOH","nik":"3300000101700001","notelp":"081200000000","alamat":"JL CONTOH 1\/2","tanggallahir":"01-01-1970","jeniskelamin":"P"}"#;
         let FindPasien::Found(p) = parse_find_pasien(body).unwrap() else { panic!() };
         assert_eq!(p.rujukan[0].value, "0000U0000000P000001");
         assert_eq!(p.nopasien, "100001");
@@ -312,6 +383,52 @@ mod tests {
         date_input_pop(&mut u);
         date_input_pop(&mut u);
         assert_eq!(u, "30-11");
+    }
+
+    #[test]
+    fn booking_from_simpan_response() {
+        let b = parse_booking(include_str!("../tests/fixtures/simpan_sukses.html")).unwrap();
+        assert_eq!(b.kode, "ABCDEF");
+        assert_eq!(b.antrian, "14");
+        assert_eq!(b.qr, "@ABCDEF");
+        let rows: Vec<(&str, &str)> = b.rows.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(rows, [
+            ("No. Antrian", "14"),
+            ("No. Booking", "ABCDEF"),
+            ("No. RM", "100001"),
+            ("No. Kartu BPJS", "0001234567890"),
+            ("Nama Pasien", "PASIEN CONTOH"),
+            ("Untuk Tanggal", "30-11-2026"),
+            ("Poli", "PENYAKIT DALAM"),
+            ("Dokter", "dr. Dokter Contoh, Sp.PD"),
+        ]);
+    }
+
+    #[test]
+    fn hostile_or_odd_server_text() {
+        assert!(parse_options_checked("<h4>A PHP Error was encountered</h4>").is_err());
+        assert!(parse_options_checked("").is_err());
+        assert!(parse_options_checked("<option value=''>Pilih Dokter</option>").unwrap().is_empty());
+        assert_eq!(strip_html("MU&#039;MIN\u{1b}[2J"), "MU'MIN[2J");
+        assert_eq!(parse_window(r#"startDate: "05-12-2026", endDate: "29-11-2026""#), None);
+        let body = r#"{"code":200,"status":"1","norujukan":"<option>Pilih Rujukan 1</option><option>A1</option>"}"#;
+        let FindPasien::Found(p) = parse_find_pasien(body).unwrap() else { panic!() };
+        assert_eq!(p.rujukan.iter().map(|o| o.value.as_str()).collect::<Vec<_>>(), ["A1"]);
+        assert_eq!(parse_booking("<img src='x?chl=%40ABCDEF'>").unwrap().qr, "@ABCDEF");
+    }
+
+    #[test]
+    fn booking_falls_back_when_table_missing() {
+        let b = parse_booking("<img src='https://x/chart?cht=qr&chl=@ABCDEF&choe=UTF-8'><b>No. Antrian : 14 </b>").unwrap();
+        assert_eq!((b.kode.as_str(), b.antrian.as_str(), b.qr.as_str()), ("ABCDEF", "14", "@ABCDEF"));
+        assert!(b.rows.is_empty());
+    }
+
+    #[test]
+    fn booking_requires_kode() {
+        assert_eq!(parse_booking(""), None);
+        assert_eq!(parse_booking("<h4>A PHP Error was encountered</h4>"), None);
+        assert_eq!(parse_booking("<td>No. Antrian</td><td>: 1</td><td>No. Booking</td><td>: </td>"), None);
     }
 
     #[test]

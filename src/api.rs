@@ -14,7 +14,11 @@ pub struct Api {
 
 impl Api {
     pub fn new(base_url: &str) -> Result<Self> {
-        let base = base_url.trim_end_matches('/').to_string();
+        let base = base_url.trim().trim_end_matches('/').to_string();
+        // NIK dan No. BPJS tidak boleh lewat koneksi tanpa enkripsi.
+        if !base.starts_with("https://") && !base.starts_with("http://127.0.0.1:") {
+            anyhow::bail!("base_url di config harus diawali https:// (sekarang: \"{base}\")");
+        }
         let mut h = HeaderMap::new();
         h.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
         h.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9,id;q=0.8"));
@@ -108,8 +112,34 @@ impl Api {
     }
 
     /// Kirim pendaftaran. Hanya dipanggil setelah konfirmasi user dan bila bukan --dry-run.
-    pub async fn simpan(&self, payload: &[(String, String)]) -> Result<String> {
-        let form: Vec<(&str, &str)> = payload.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        self.post("booking/simpan", &form).await
+    /// Isi respons selalu dikembalikan, termasuk untuk HTTP error atau koneksi yang putus
+    /// di tengah, karena bisa memuat kode booking.
+    pub async fn simpan(&self, payload: &[(String, String)]) -> Result<SimpanResponse> {
+        let mut res = self
+            .http
+            .post(self.url("booking/simpan"))
+            .form(payload)
+            // Server lambat lebih baik ditunggu daripada hasilnya jadi tidak jelas.
+            .timeout(Duration::from_secs(90))
+            .send()
+            .await
+            .context("request booking/simpan gagal")?;
+        let status = res.status();
+        let mut body = Vec::new();
+        let error = loop {
+            match res.chunk().await {
+                Ok(Some(c)) => body.extend_from_slice(&c),
+                Ok(None) => break None,
+                Err(e) => break Some(format!("respons terputus: {e}")),
+            }
+        };
+        let error = error.or_else(|| (!status.is_success()).then(|| format!("HTTP {status}")));
+        Ok(SimpanResponse { body, error })
     }
+}
+
+pub struct SimpanResponse {
+    pub body: Vec<u8>,
+    /// Masalah HTTP/koneksi, bila ada.
+    pub error: Option<String>,
 }
